@@ -11,7 +11,7 @@ uv sync  # or: pip install -e .
 ### Configuration
 
 - Provide any required API keys for the LLM provider and `WebSearchTool` through the environment. For OpenAI models, export `OPENAI_API_KEY`. The web search backend is automatically handled by the provider when available.
-- Optional environment variables: `COORDINATOR_MODEL`, `RESEARCH_MODEL`, `VALIDATOR_MODEL` (default: `openai:gpt-4o-mini`).
+- Optional environment variables: `COORDINATOR_MODEL`, `RESEARCH_MODEL`, `VALIDATOR_MODEL` (defaults align with OpenAI Responses models such as `gpt-5`, `o4-mini-deep-research`, and `gpt-4o-mini`). Ensure your account has access to these models and the OpenAI web search preview capability.
 
 ### Usage
 
