@@ -3,21 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import TypeVar
 
 from pydantic import BaseModel, Field
-from pydantic_ai import Agent, WebSearchTool
+from pydantic_ai import Agent, ModelMessage, RunContext, WebSearchTool
 from pydantic_ai.models.openai import OpenAIResponsesModel
 
 DEFAULT_COORDINATOR_MODEL = OpenAIResponsesModel(
     os.getenv("COORDINATOR_MODEL", "gpt-5")
 )
 DEFAULT_RESEARCH_MODEL = OpenAIResponsesModel(
-    os.getenv("RESEARCH_MODEL", "o4-mini-deep-research")
+    os.getenv("RESEARCH_MODEL", "gpt-4.1"),
 )
 DEFAULT_VALIDATOR_MODEL = OpenAIResponsesModel(
     os.getenv("VALIDATOR_MODEL", "gpt-4o-mini")
@@ -70,20 +69,60 @@ class TaskAssignment:
     task: ResearchTask
 
 
-def build_coordinator_agent(model) -> Agent[None, CoordinatorDecision]:
-    return Agent[
-        None,
+@dataclass(slots=True)
+class CoordinatorState:
+    """Runtime state provided to the coordinator agent."""
+
+    user_goal: str
+    validated_findings: Sequence[ResearchFinding]
+    validator_feedback: Sequence[ValidationResult]
+
+
+@dataclass(slots=True)
+class ValidationContext:
+    """Runtime state provided to the validator agent."""
+
+    assignment: TaskAssignment
+    finding: ResearchFinding
+
+
+def build_coordinator_agent(model) -> Agent[CoordinatorState, CoordinatorDecision]:
+    agent = Agent[
+        CoordinatorState,
         CoordinatorDecision,
     ](
         model,
+        deps_type=CoordinatorState,
         instructions=(
             "You are the planning coordinator for a web research team. "
             "Summarize your rationale, propose a concise list of focused research "
             "tasks, and decide if the team already has enough validated findings. "
-            "Use validator feedback to refine future tasks."
+            "When the validator highlights blockers, loosen or simplify task "
+            "requirements so that researchers can still gather useful evidence. "
+            "Always explain any compromises you make in pursuit of the user's goal."
         ),
         output_type=CoordinatorDecision,
     )
+
+    @agent.system_prompt
+    async def coordinator_prompt(ctx: RunContext[CoordinatorState]) -> str:
+        state = ctx.deps
+        validated = "\n".join(
+            f"- {finding.task_title}: {finding.answer}"
+            for finding in state.validated_findings
+        )
+        feedback = "\n".join(
+            f"- {item.task_title}: {item.feedback}" for item in state.validator_feedback
+        )
+        return (
+            f"User goal:\n{state.user_goal}\n\n"
+            "Validated findings:\n"
+            f"{validated or 'None so far.'}\n\n"
+            "Outstanding validator feedback:\n"
+            f"{feedback or 'None pending.'}"
+        )
+
+    return agent
 
 
 def build_research_agent(model) -> Agent[None, ResearchFinding]:
@@ -98,17 +137,18 @@ def build_research_agent(model) -> Agent[None, ResearchFinding]:
             "answer. Provide bullet key points, cite reputable sources as URLs, "
             "and estimate confidence between 0 and 1."
         ),
-        builtin_tools=[WebSearchTool, "web_search_preview"],
+        builtin_tools=[WebSearchTool()],
         output_type=ResearchFinding,
     )
 
 
-def build_validator_agent(model) -> Agent[None, ValidationResult]:
-    return Agent[
-        None,
+def build_validator_agent(model) -> Agent[ValidationContext, ValidationResult]:
+    agent = Agent[
+        ValidationContext,
         ValidationResult,
     ](
         model,
+        deps_type=ValidationContext,
         instructions=(
             "You review research findings for quality. Compare the task description "
             "with the provided finding, verify that the answer addresses the focus, "
@@ -118,6 +158,27 @@ def build_validator_agent(model) -> Agent[None, ValidationResult]:
         ),
         output_type=ValidationResult,
     )
+
+    @agent.system_prompt
+    async def validator_prompt(ctx: RunContext[ValidationContext]) -> str:
+        state = ctx.deps
+        task = state.assignment.task
+        finding = state.finding
+        key_points = "\n".join(f"- {point}" for point in finding.key_points)
+        sources = "\n".join(finding.sources)
+        return (
+            f"Task title: {task.title}\n"
+            f"Focus: {task.focus}\n"
+            f"Expected deliverable: {task.deliverable}\n"
+            "---\n"
+            f"Proposed answer: {finding.answer}\n"
+            "Key points:\n"
+            f"{key_points or 'No key points provided.'}\n"
+            "Sources:\n"
+            f"{sources or 'No sources provided.'}"
+        )
+
+    return agent
 
 
 T = TypeVar("T")
@@ -129,31 +190,21 @@ def batched(items: Sequence[T], size: int) -> Iterable[Sequence[T]]:
 
 
 async def request_plan(
-    agent: Agent[None, CoordinatorDecision],
-    user_goal: str,
-    validated_findings: Sequence[ResearchFinding],
-    validator_feedback: Sequence[ValidationResult],
+    agent: Agent[CoordinatorState, CoordinatorDecision],
+    state: CoordinatorState,
 ) -> CoordinatorDecision:
-    payload: dict[str, Any] = {
-        "user_goal": user_goal,
-        "validated_findings": [finding.model_dump() for finding in validated_findings],
-        "validator_feedback": [
-            feedback.model_dump() for feedback in validator_feedback
-        ],
-    }
-    prompt = (
-        "Plan the next research iteration given the state below. "
-        "Always return JSON matching your structured schema.\n\n"
-        + json.dumps(payload, indent=2)
+    result = await agent.run(
+        "Plan the next research iteration.",
+        deps=state,
     )
-    result = await agent.run(prompt)
     return result.output
 
 
 async def run_research_task(
     agent: Agent[None, ResearchFinding],
     assignment: TaskAssignment,
-) -> ResearchFinding:
+    message_history: Sequence[ModelMessage] | None = None,
+) -> tuple[ResearchFinding, list[ModelMessage]]:
     task = assignment.task
     prompt = (
         "Execute the following research assignment. Respond using your structured schema.\n"
@@ -162,32 +213,34 @@ async def run_research_task(
         f"Focus: {task.focus}\n"
         f"Deliverable guidance: {task.deliverable}"
     )
-    result = await agent.run(prompt)
+    if message_history is not None:
+        result = await agent.run(prompt, message_history=list(message_history))
+    else:
+        result = await agent.run(prompt)
     finding = result.output
-    return finding.model_copy(update={"task_title": task.title})
+    return (
+        finding.model_copy(update={"task_title": task.title}),
+        list(result.new_messages()),
+    )
 
 
 async def run_validation(
-    agent: Agent[None, ValidationResult],
+    agent: Agent[ValidationContext, ValidationResult],
     assignment: TaskAssignment,
     finding: ResearchFinding,
 ) -> ValidationResult:
-    payload = {
-        "task": assignment.task.model_dump(),
-        "finding": finding.model_dump(),
-    }
-    prompt = (
-        "Assess the research output against the task requirements. "
-        "Return structured validation only.\n\n" + json.dumps(payload, indent=2)
+    result = await agent.run(
+        "Assess the research output against the task requirements.",
+        deps=ValidationContext(assignment=assignment, finding=finding),
     )
-    result = await agent.run(prompt)
     return result.output.model_copy(update={"task_title": assignment.task.title})
 
 
 async def run_iteration(
     research_agents: Sequence[Agent[None, ResearchFinding]],
-    validator: Agent[None, ValidationResult],
+    validator: Agent[ValidationContext, ValidationResult],
     assignments: Sequence[TaskAssignment],
+    research_history: dict[str, list[ModelMessage]],
 ) -> tuple[list[ResearchFinding], list[ValidationResult]]:
     findings: list[ResearchFinding] = []
     validations: list[ValidationResult] = []
@@ -199,11 +252,25 @@ async def run_iteration(
     agent_pool = research_agents[:workers]
 
     for batch in batched(assignments, workers):
-        research_coros = [
-            run_research_task(agent_pool[idx], assignment)
-            for idx, assignment in enumerate(batch)
-        ]
-        batch_findings = await asyncio.gather(*research_coros)
+        history_snapshots: list[tuple[TaskAssignment, list[ModelMessage]]] = []
+        research_coros = []
+        for index, assignment in enumerate(batch):
+            existing_history = research_history.get(assignment.task.title, [])
+            history_copy = list(existing_history)
+            history_snapshots.append((assignment, history_copy))
+            research_coros.append(
+                run_research_task(agent_pool[index], assignment, history_copy)
+            )
+
+        batch_outputs = await asyncio.gather(*research_coros)
+        batch_findings: list[ResearchFinding] = []
+        for (assignment, history_copy), (finding, new_messages) in zip(
+            history_snapshots, batch_outputs, strict=False
+        ):
+            batch_findings.append(finding)
+            updated_history = history_copy + list(new_messages)
+            research_history[assignment.task.title] = updated_history
+
         findings.extend(batch_findings)
 
         validation_coros = [
@@ -220,16 +287,21 @@ async def orchestrate_research(user_goal: str) -> list[ResearchFinding]:
     research_agents = [
         build_research_agent(DEFAULT_RESEARCH_MODEL),
         build_research_agent(DEFAULT_RESEARCH_MODEL),
+        build_research_agent(DEFAULT_RESEARCH_MODEL),
     ]
     validator = build_validator_agent(DEFAULT_VALIDATOR_MODEL)
 
     validated: list[ResearchFinding] = []
     pending_feedback: list[ValidationResult] = []
+    research_history: dict[str, list[ModelMessage]] = {}
 
     for iteration in range(5):
-        decision = await request_plan(
-            coordinator, user_goal, validated, pending_feedback
+        state = CoordinatorState(
+            user_goal=user_goal,
+            validated_findings=tuple(validated),
+            validator_feedback=tuple(pending_feedback),
         )
+        decision = await request_plan(coordinator, state)
         print(f"\n--- Iteration {iteration} plan ---")
         print(f"Rationale: {decision.rationale}")
         print(f"Tasks: {[task.title for task in decision.tasks]}")
@@ -243,7 +315,7 @@ async def orchestrate_research(user_goal: str) -> list[ResearchFinding]:
         ]
 
         findings, validations = await run_iteration(
-            research_agents, validator, assignments
+            research_agents, validator, assignments, research_history
         )
 
         pending_feedback = []
@@ -265,7 +337,9 @@ async def orchestrate_research(user_goal: str) -> list[ResearchFinding]:
 def format_results(findings: Iterable[ResearchFinding]) -> str:
     lines = []
     for finding in findings:
-        lines.append(f"- {finding.task_title}: {finding.answer}")
+        lines.append(
+            f"- {finding.task_title}: {finding.answer}\nKey points: {', '.join(finding.key_points)}\n"
+        )
         if finding.sources:
             lines.append(f"  Sources: {', '.join(finding.sources)}")
     return "\n".join(lines)
